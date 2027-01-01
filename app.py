@@ -53,6 +53,9 @@ FRAME_ANCESTORS = os.environ.get("FRAME_ANCESTORS", "").strip() or "'self'"
 # Wrong-password throttle, per client address (one worker, so in-memory is enough).
 MAX_FAILED_PASSWORDS = 10
 FAILED_PASSWORD_WINDOW = 15 * 60
+# Cap on remembered client addresses, so a flood of wrong guesses from many
+# (e.g. IPv6) addresses can't grow the table without bound.
+MAX_TRACKED_CLIENTS = 1000
 
 _cache = {"data": None, "ts": 0}
 _lock = threading.Lock()
@@ -97,12 +100,26 @@ def _password_blocked(ip):
         return count >= MAX_FAILED_PASSWORDS
 
 
+def _prune_failed(now):
+    """Keeps the throttle table bounded (call with _failed_lock held): expired
+    windows go first, then the oldest ones if it is still over the cap."""
+    for ip in [ip for ip, (_, since) in _failed.items() if now - since > FAILED_PASSWORD_WINDOW]:
+        del _failed[ip]
+    excess = len(_failed) - MAX_TRACKED_CLIENTS
+    if excess > 0:
+        for ip in sorted(_failed, key=lambda ip: _failed[ip][1])[:excess]:
+            del _failed[ip]
+
+
 def _password_failed(ip):
+    now = time.time()
     with _failed_lock:
-        count, since = _failed.get(ip, (0, time.time()))
-        if time.time() - since > FAILED_PASSWORD_WINDOW:
-            count, since = 0, time.time()
+        count, since = _failed.get(ip, (0, now))
+        if now - since > FAILED_PASSWORD_WINDOW:
+            count, since = 0, now
         _failed[ip] = (count + 1, since)
+        if len(_failed) > MAX_TRACKED_CLIENTS:
+            _prune_failed(now)
     log.warning("Wrong settings password from %s", ip)
 
 
@@ -202,7 +219,11 @@ def api_alerts_test():
     configured channel gets a test. POST only: it has side effects.
     """
     body = request.get_json(silent=True) or {}
+    if not isinstance(body, dict):
+        return jsonify({"error": "Request body must be a JSON object"}), 400
     channel = body.get("channel")
+    if channel is not None and not isinstance(channel, str):
+        return jsonify({"error": "channel must be text"}), 400
     if channel:
         try:
             eff = settings_store.channel_settings_for_test(settings_store.effective(), body.get("settings"))

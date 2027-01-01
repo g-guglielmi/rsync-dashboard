@@ -61,6 +61,22 @@ def test_wrong_passwords_are_throttled(client, app_module):
     assert client.get("/api/settings", headers=auth()).status_code == 200
 
 
+def test_throttle_table_stays_bounded(app_module, monkeypatch):
+    monkeypatch.setattr(app_module, "MAX_TRACKED_CLIENTS", 5)
+    for i in range(50):
+        app_module._password_failed(f"10.0.0.{i}")
+    assert len(app_module._failed) <= 5
+    assert "10.0.0.49" in app_module._failed          # the newest offender is kept
+
+
+def test_throttle_pruning_drops_expired_windows_first(app_module, monkeypatch):
+    monkeypatch.setattr(app_module, "MAX_TRACKED_CLIENTS", 2)
+    stale = app_module.time.time() - app_module.FAILED_PASSWORD_WINDOW - 1
+    app_module._failed.update({"old-1": (3, stale), "old-2": (3, stale)})
+    app_module._password_failed("fresh")
+    assert set(app_module._failed) == {"fresh"}
+
+
 def test_side_effect_endpoints_are_post_only(client):
     assert client.get("/api/alerts/test").status_code == 405
     assert client.get("/api/alerts/check").status_code == 405
@@ -78,6 +94,13 @@ def test_oversized_body_is_rejected(client):
 def test_malformed_types_are_400(client):
     for payload in ({"job_intervals": 5}, {"telegram": "abc"}, {"events": 5}, {"discord": {"webhook": "http://x"}}):
         r = client.put("/api/settings", json=payload, headers=auth())
+        assert r.status_code == 400, payload
+        assert r.get_json()["error"]
+
+
+def test_alert_test_with_a_malformed_body_is_400(client):
+    for payload in ([1, 2], {"channel": {"a": 1}}, {"channel": ["discord"]}, {"channel": 5}):
+        r = client.post("/api/alerts/test", json=payload, headers=auth())
         assert r.status_code == 400, payload
         assert r.get_json()["error"]
 
